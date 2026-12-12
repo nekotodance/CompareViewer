@@ -7,8 +7,14 @@ from PyQt5.QtMultimedia import QSound
 import pvsubfunc
 from natsort import os_sorted
 
+try:
+    import pygame
+    HAS_PYGAME = True
+except ImportError:
+    HAS_PYGAME = False
+
 # アプリ名称
-WINDOW_TITLE = "Compare Viewer Multi 0.1.5"
+WINDOW_TITLE = "Compare Viewer Multi 0.1.6"
 # 設定ファイル
 SETTINGS_FILE = "CompareViewerMulti_settings.json"
 # 設定ファイルのキー名
@@ -35,6 +41,74 @@ BACK_COLORS = [
     "background-color: #0E0E0E;"
 ]
 
+PAD_PROFILES = {
+    "xinput": {
+        "A": 0,
+        "B": 1,
+        "X": 2,
+        "Y": 3,
+        "L1": 4,
+        "R1": 5,
+        "SELECT": 6,
+        "START": 7,
+        "L3": 8,       # 左スティック押し込み
+        "R3": 9,       # 右スティック押し込み
+        "MENU": 10,
+        "L2_BTN": None,
+        "R2_BTN": None,
+        "AXIS_LX": 0,
+        "AXIS_LY": 1,
+        "AXIS_RX": 2,
+        "AXIS_RY": 3,
+        "AXIS_LT": 4,
+        "AXIS_RT": 5,
+    },
+    "bluetooth": {
+        "A": 0,
+        "B": 1,
+        "X": 3,
+        "Y": 4,
+        "L1": 6,
+        "R1": 7,
+        "SELECT": 10,
+        "START": 11,
+        "MENU": 12,
+        "L3": 13,
+        "R3": 14,
+        "L2_BTN": 8,
+        "R2_BTN": 9,
+        "AXIS_LX": 0,
+        "AXIS_LY": 1,
+        "AXIS_RX": 2,
+        "AXIS_RY": 3,
+        "AXIS_LT": None,
+        "AXIS_RT": None,
+    },
+}
+
+# 十字キーリピート設定（ミリ秒）
+PAD_REPEAT_INITIAL_DELAY = 400  # 初回リピートまでの遅延（長め）
+PAD_REPEAT_INTERVAL = 40        # 2回目以降のリピート間隔（早め）
+
+# LT / RT アナログトリガー反応閾値
+PAD_TRIGGER_THRESHOLD = 0.5
+
+
+def detect_pad_profile(joystick):
+    """接続状態（2.4GHz/XInput系 vs Bluetooth/D-Input系）を自動判定して (profile_name, profile_dict) を返す"""
+    name = joystick.get_name().lower()
+    guid = joystick.get_guid().lower()
+    num_buttons = joystick.get_numbuttons()
+
+    if "xbox" in name or "xinput" in name or "030000005e04" in guid:
+        return "xinput", PAD_PROFILES["xinput"]
+
+    if num_buttons <= 11:
+        return "xinput", PAD_PROFILES["xinput"]
+
+    return "bluetooth", PAD_PROFILES["bluetooth"]
+
+
 class CompareViewer(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -44,11 +118,272 @@ class CompareViewer(QMainWindow):
         # 押下中のキーの順序を保持するリスト（押し順ケア用）
         self.active_swap_keys = []
 
+        # ゲームパッド状態保持
+        self.joystick = None
+        self.pad_mode = "xinput"
+        self.pad_profile = PAD_PROFILES["xinput"]
+        self.prev_pad_buttons = set()
+        self.prev_hat = (0, 0)
+        self.lt_active = False
+        self.rt_active = False
+        # 左右移動リピート用状態: None, -1(左), 1(右)
+        self.pad_repeat_dir = None
+        self.pad_repeat_timer = QTimer(self)
+        self.pad_repeat_timer.setSingleShot(True)
+        self.pad_repeat_timer.timeout.connect(self.on_pad_repeat_timeout)
+
+        self.pad_timer = QTimer(self)
+        self.pad_timer.timeout.connect(self.poll_gamepad)
+
         # 自動ページ送り用タイマー
         self.auto_timer = QTimer(self)
         self.auto_timer.timeout.connect(lambda: self.navigate_images(1))
 
         self.init_ui()
+        self.init_gamepad()
+
+    def init_gamepad(self):
+        if not HAS_PYGAME:
+            return
+        if not pygame.get_init():
+            pygame.init()
+        pygame.joystick.quit()
+        pygame.joystick.init()
+        self.joystick = None
+        self.pad_mode = "xinput"
+        self.pad_profile = PAD_PROFILES["xinput"]
+        self.prev_pad_buttons = set()
+        self.prev_hat = (0, 0)
+        self.lt_active = False
+        self.rt_active = False
+        self.stop_pad_repeat()
+
+        if pygame.joystick.get_count() > 0:
+            self.joystick = pygame.joystick.Joystick(0)
+            self.joystick.init()
+            self.pad_mode, self.pad_profile = detect_pad_profile(self.joystick)
+            if not self.pad_timer.isActive():
+                self.pad_timer.start(16)  # 約60fpsでポーリング
+        else:
+            if self.pad_timer.isActive():
+                self.pad_timer.stop()
+
+    def reconnect_gamepad(self):
+        if Qt.Key_Z in self.active_swap_keys:
+            self.active_swap_keys.remove(Qt.Key_Z)
+        self.init_gamepad()
+        self.update_image()
+
+    def toggle_minimize_restore(self):
+        if self.isMinimized():
+            self.showNormal()
+            self.activateWindow()
+        else:
+            if self.fullscreen:
+                self.toggleFullscreen()
+            self.showMinimized()
+
+    def start_pad_repeat(self, direction):
+        self.pad_repeat_dir = direction
+        self.navigate_images(direction)
+        self.pad_repeat_timer.start(PAD_REPEAT_INITIAL_DELAY)
+
+    def stop_pad_repeat(self, direction=None):
+        if direction is not None and self.pad_repeat_dir is not None and self.pad_repeat_dir != direction:
+            return
+        self.pad_repeat_dir = None
+        self.pad_repeat_timer.stop()
+
+    def on_pad_repeat_timeout(self):
+        if self.pad_repeat_dir is None:
+            return
+        self.navigate_images(self.pad_repeat_dir)
+        self.pad_repeat_timer.start(PAD_REPEAT_INTERVAL)
+
+    def poll_gamepad(self):
+        if self.joystick is None:
+            return
+        pygame.event.pump()
+        profile = self.pad_profile
+
+        # --- 1. 上下左右キー（D-pad / Hat）---
+        if self.joystick.get_numhats() > 0:
+            hx, hy = self.joystick.get_hat(0)
+        else:
+            hx, hy = 0, 0
+        prev_hx, prev_hy = self.prev_hat
+
+        # 左右（カーソル左・右相当：押しっぱなしリピート対応）
+        if hx != prev_hx:
+            if hx < 0:
+                self.start_pad_repeat(-1)
+            elif hx > 0:
+                self.start_pad_repeat(1)
+            else:
+                if prev_hx < 0:
+                    self.stop_pad_repeat(-1)
+                elif prev_hx > 0:
+                    self.stop_pad_repeat(1)
+                else:
+                    self.stop_pad_repeat()
+
+        # 上下（カーソル上・下相当）
+        if hy != prev_hy:
+            if hy < 0:
+                # 下キー押下：Zキーと同じ（slot 1 と 2 の入替）
+                if Qt.Key_Z not in self.active_swap_keys:
+                    self.active_swap_keys.append(Qt.Key_Z)
+                    self.update_image()
+            elif prev_hy < 0 and hy >= 0:
+                # 下キー離上
+                if Qt.Key_Z in self.active_swap_keys:
+                    self.active_swap_keys.remove(Qt.Key_Z)
+                    self.update_image()
+            elif hy > 0:
+                # 上キー（カーソル上相当）
+                pass
+
+        self.prev_hat = (hx, hy)
+
+        # --- 2. ABXYボタン（WASDキー相当）---
+        num_buttons = self.joystick.get_numbuttons()
+        current_buttons = {b for b in range(num_buttons) if self.joystick.get_button(b)}
+        pressed = current_buttons - self.prev_pad_buttons
+        released = self.prev_pad_buttons - current_buttons
+
+        btn_a = profile["A"]
+        btn_b = profile["B"]
+        btn_x = profile["X"]
+        btn_y = profile["Y"]
+        btn_l1 = profile["L1"]
+        btn_r1 = profile["R1"]
+        btn_select = profile["SELECT"]
+        btn_start = profile["START"]
+        btn_l3 = profile["L3"]
+        btn_r3 = profile["R3"]
+        btn_menu = profile["MENU"]
+        btn_l2 = profile["L2_BTN"]
+        btn_r2 = profile["R2_BTN"]
+
+        for btn in pressed:
+            if btn_a is not None and btn == btn_a:
+                # A -> Sキー（下：slot 1 と 2 の入替）
+                if Qt.Key_Z not in self.active_swap_keys:
+                    self.active_swap_keys.append(Qt.Key_Z)
+                    self.update_image()
+            elif btn_b is not None and btn == btn_b:
+                # B -> Dキー（右/進む：キーリピート対応）
+                self.start_pad_repeat(1)
+            elif btn_x is not None and btn == btn_x:
+                # X -> Aキー（左/戻る：キーリピート対応）
+                self.start_pad_repeat(-1)
+            elif btn_y is not None and btn == btn_y:
+                # Y -> Wキー（上）
+                pass
+            elif btn_l1 is not None and btn == btn_l1:
+                # L1
+                pass
+            elif btn_r1 is not None and btn == btn_r1:
+                # R1
+                pass
+            elif btn_l2 is not None and btn == btn_l2:
+                # L2（ボタン扱い機種：最小化/復元）
+                self.toggle_minimize_restore()
+                return
+            elif btn_r2 is not None and btn == btn_r2:
+                # R2（ボタン扱い機種：Enter相当の全画面切替）
+                self.toggleFullscreen()
+            elif btn_select is not None and btn == btn_select:
+                # SELECT
+                pass
+            elif btn_start is not None and btn == btn_start:
+                # START
+                pass
+            elif btn_l3 is not None and btn == btn_l3:
+                # L3
+                pass
+            elif btn_r3 is not None and btn == btn_r3:
+                # R3
+                pass
+            elif btn_menu is not None and btn == btn_menu:
+                # MENU -> ESCキー相当（アプリ終了）
+                self.appexit()
+                return
+
+        for btn in released:
+            if btn_a is not None and btn == btn_a:
+                if Qt.Key_Z in self.active_swap_keys:
+                    self.active_swap_keys.remove(Qt.Key_Z)
+                    self.update_image()
+            elif btn_b is not None and btn == btn_b:
+                self.stop_pad_repeat(1)
+            elif btn_x is not None and btn == btn_x:
+                self.stop_pad_repeat(-1)
+            elif btn_y is not None and btn == btn_y:
+                pass
+            elif btn_l1 is not None and btn == btn_l1:
+                pass
+            elif btn_r1 is not None and btn == btn_r1:
+                pass
+            elif btn_l2 is not None and btn == btn_l2:
+                pass
+            elif btn_r2 is not None and btn == btn_r2:
+                pass
+            elif btn_select is not None and btn == btn_select:
+                pass
+            elif btn_start is not None and btn == btn_start:
+                pass
+            elif btn_l3 is not None and btn == btn_l3:
+                pass
+            elif btn_r3 is not None and btn == btn_r3:
+                pass
+            elif btn_menu is not None and btn == btn_menu:
+                pass
+
+        self.prev_pad_buttons = current_buttons
+
+        # --- 3. LT / RT（アナログトリガー軸）---
+        num_axes = self.joystick.get_numaxes()
+        idx_lt = profile["AXIS_LT"]
+        idx_rt = profile["AXIS_RT"]
+        lt_val = self.joystick.get_axis(idx_lt) if idx_lt is not None and num_axes > idx_lt else 0.0
+        rt_val = self.joystick.get_axis(idx_rt) if idx_rt is not None and num_axes > idx_rt else 0.0
+        if lt_val > PAD_TRIGGER_THRESHOLD:
+            if not self.lt_active:
+                self.lt_active = True
+                self.toggle_minimize_restore()
+                return
+        else:
+            self.lt_active = False
+
+        if rt_val > PAD_TRIGGER_THRESHOLD:
+            if not self.rt_active:
+                self.rt_active = True
+                self.toggleFullscreen()
+        else:
+            self.rt_active = False
+
+        # --- 4. 左アナログスティック ---
+        idx_lx = profile["AXIS_LX"]
+        idx_ly = profile["AXIS_LY"]
+        lx = self.joystick.get_axis(idx_lx) if idx_lx is not None and num_axes > idx_lx else 0.0
+        ly = self.joystick.get_axis(idx_ly) if idx_ly is not None and num_axes > idx_ly else 0.0
+        if abs(lx) > 0.2 or abs(ly) > 0.2:
+            # 左アナログスティック処理欄
+            pass
+        else:
+            pass
+
+        # --- 5. 右アナログスティック ---
+        idx_rx = profile["AXIS_RX"]
+        idx_ry = profile["AXIS_RY"]
+        rx = self.joystick.get_axis(idx_rx) if idx_rx is not None and num_axes > idx_rx else 0.0
+        ry = self.joystick.get_axis(idx_ry) if idx_ry is not None and num_axes > idx_ry else 0.0
+        if abs(rx) > 0.2 or abs(ry) > 0.2:
+            # 右アナログスティック処理欄
+            pass
+        else:
+            pass
 
     def init_ui(self):
         self.image_paths = [None] * MAX_VIEW
@@ -123,10 +458,15 @@ class CompareViewer(QMainWindow):
         self.setAcceptDrops(True)
 
     def appexit(self):
+        self.stop_pad_repeat()
+        if self.pad_timer.isActive():
+            self.pad_timer.stop()
         if self.auto_timer.isActive():
             self.auto_timer.stop()
         if self.fullscreen:
             self.toggleFullscreen()
+        if HAS_PYGAME and pygame.get_init():
+            pygame.quit()
         self.close()
 
     def create_setting_file(self):
@@ -202,6 +542,7 @@ class CompareViewer(QMainWindow):
             elif key == Qt.Key_N:
                 mapping[5], mapping[6] = mapping[6], mapping[5]
         return mapping
+
     def getParentDir(self, path):
         return os.path.basename(os.path.dirname(path))
 
@@ -405,6 +746,8 @@ class CompareViewer(QMainWindow):
             self.navigate_images(1)
         elif keyid in {Qt.Key_A, Qt.Key_Left}:
             self.navigate_images(-1)
+        elif keyid == Qt.Key_J:
+            self.reconnect_gamepad()
         elif keyid in {Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6, Qt.Key_7}:
             numsplit = (keyid - Qt.Key_2) + 2
             self.set_split_count(numsplit)
@@ -481,7 +824,7 @@ class CompareViewer(QMainWindow):
             if Qt.Key_Z in self.active_swap_keys:
                 self.active_swap_keys.remove(Qt.Key_Z)
                 self.update_image()
-        super().keyPressEvent(event)
+        super().keyReleaseEvent(event)
 
     def resizeEvent(self, event):
         self.update_image()
@@ -580,8 +923,14 @@ class CompareViewer(QMainWindow):
         super().mouseDoubleClickEvent(event)
 
     def closeEvent(self, event):
+        self.stop_pad_repeat()
+        if self.pad_timer.isActive():
+            self.pad_timer.stop()
+        if HAS_PYGAME and pygame.get_init():
+            pygame.quit()
         self.save_settings()
         super().closeEvent(event)
+
 
 if __name__ == '__main__':
     app = QApplication(sys.argv)
