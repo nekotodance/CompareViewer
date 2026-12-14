@@ -14,7 +14,7 @@ except ImportError:
     HAS_PYGAME = False
 
 # アプリ名称
-WINDOW_TITLE = "Compare Viewer Multi 0.1.6"
+WINDOW_TITLE = "Compare Viewer Multi 0.1.7"
 # 設定ファイル
 SETTINGS_FILE = "CompareViewerMulti_settings.json"
 # 設定ファイルのキー名
@@ -78,9 +78,9 @@ PAD_PROFILES = {
         "L2_BTN": 8,
         "R2_BTN": 9,
         "AXIS_LX": 0,
-        "AXIS_LY": 1,
-        "AXIS_RX": 2,
-        "AXIS_RY": 3,
+        "AXIS_LY": 2,
+        "AXIS_RX": 3,
+        "AXIS_RY": 4,
         "AXIS_LT": None,
         "AXIS_RT": None,
     },
